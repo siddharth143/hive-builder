@@ -5,23 +5,6 @@ on:
     # 09:00 IST (UTC+5:30) → 03:30 UTC
     - cron: "30 3 * * *"
   workflow_dispatch:
-    inputs:
-      gmail_labels:
-        description: "Override GMAIL_LABELS (leave blank to use secret)"
-        required: false
-        default: ""
-      date_window_days:
-        description: "Override DATE_WINDOW_DAYS — use 0 for all history (leave blank to use secret)"
-        required: false
-        default: ""
-      max_emails_per_label:
-        description: "Override MAX_EMAILS_PER_LABEL (leave blank to use secret)"
-        required: false
-        default: ""
-      output_filename:
-        description: "Override OUTPUT_FILENAME, e.g. lenny-historical-digest.md (leave blank for default)"
-        required: false
-        default: ""
 
 jobs:
   digest:
@@ -31,14 +14,13 @@ jobs:
       GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
       GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
       GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
-      GMAIL_LABELS: ${{ inputs.gmail_labels != '' && inputs.gmail_labels || secrets.GMAIL_LABELS }}
-      DATE_WINDOW_DAYS: ${{ inputs.date_window_days != '' && inputs.date_window_days || secrets.DATE_WINDOW_DAYS }}
+      GMAIL_LABELS: ${{ secrets.GMAIL_LABELS }}
+      DATE_WINDOW_DAYS: ${{ secrets.DATE_WINDOW_DAYS }}
       GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
       GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
       SUMMARISATION_PERSONA: ${{ secrets.SUMMARISATION_PERSONA }}
       FILTER_KEYWORDS: ${{ secrets.FILTER_KEYWORDS }}
-      MAX_EMAILS_PER_LABEL: ${{ inputs.max_emails_per_label != '' && inputs.max_emails_per_label || secrets.MAX_EMAILS_PER_LABEL }}
-      OUTPUT_FILENAME: ${{ inputs.output_filename }}
+      MAX_EMAILS_PER_LABEL: ${{ secrets.MAX_EMAILS_PER_LABEL }}
       DROPBOX_ACCESS_TOKEN: ${{ secrets.DROPBOX_ACCESS_TOKEN }}
       DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
       DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
@@ -57,47 +39,4 @@ jobs:
         run: pip install -r requirements.txt
 
       - name: Run digest
-        id: run_digest
-        continue-on-error: true
-        run: |
-          set +e
-          python src/digest.py 2>&1 | tee digest.log
-          status=${PIPESTATUS[0]}
-          echo "exit_code=$status" >> "$GITHUB_OUTPUT"
-
-          if [ "$status" -eq 0 ]; then
-            echo "result=success" >> "$GITHUB_OUTPUT"
-          elif [ "$status" -eq 42 ]; then
-            echo "result=gmail_oauth_refresh_failed" >> "$GITHUB_OUTPUT"
-          else
-            echo "result=failed" >> "$GITHUB_OUTPUT"
-          fi
-
-      - name: Write failure summary
-        if: steps.run_digest.outputs.exit_code != '0'
-        run: |
-          {
-            echo "## Daily digest failed"
-            echo ""
-            echo "- Result: \`${{ steps.run_digest.outputs.result }}\`"
-            echo "- Exit code: \`${{ steps.run_digest.outputs.exit_code }}\`"
-            echo ""
-            if [ "${{ steps.run_digest.outputs.result }}" = "gmail_oauth_refresh_failed" ]; then
-              echo "### Action required"
-              echo "- Re-issue Gmail refresh token using the same OAuth client as \`GMAIL_CLIENT_ID\` and \`GMAIL_CLIENT_SECRET\`."
-              echo "- Update secret \`GMAIL_REFRESH_TOKEN\`."
-              echo "- Re-run this workflow."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
-
-      - name: Upload digest log artifact on failure
-        if: steps.run_digest.outputs.exit_code != '0'
-        uses: actions/upload-artifact@v4
-        with:
-          name: digest-log-${{ github.run_id }}
-          path: digest.log
-          retention-days: 14
-
-      - name: Fail workflow if digest failed
-        if: steps.run_digest.outputs.exit_code != '0'
-        run: exit 1
+        run: python src/digest.py
