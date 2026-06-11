@@ -31,6 +31,7 @@ from googleapiclient.errors import HttpError
 GMAIL_SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",)
 GMAIL_TOKEN_URI = "https://oauth2.googleapis.com/token"
 GMAIL_EXECUTE_RETRIES = 3       # built-in retry in googleapiclient .execute()
+EXIT_GMAIL_OAUTH_REFRESH_FAILED = 42
 
 # Per-email structured summaries can be long; too-small limits truncate mid-bullet.
 GEMINI_MAX_OUTPUT_TOKENS = 8192
@@ -322,8 +323,8 @@ def _load_config() -> dict[str, Any]:
     except ValueError:
         print("DATE_WINDOW_DAYS must be an integer.", file=sys.stderr)
         raise SystemExit(1)
-    if date_window < 1:
-        print("DATE_WINDOW_DAYS must be at least 1.", file=sys.stderr)
+    if date_window < 0:
+        print("DATE_WINDOW_DAYS must be 0 (no limit) or a positive integer.", file=sys.stderr)
         raise SystemExit(1)
 
     try:
@@ -384,6 +385,7 @@ def _load_config() -> dict[str, Any]:
         "dropbox_app_secret": dropbox_app_secret,
         "dropbox_folder_path": os.environ["DROPBOX_FOLDER_PATH"].strip().rstrip("/"),
         "max_emails_per_label": max_emails,
+        "output_filename": (os.environ.get("OUTPUT_FILENAME") or "").strip(),
     }
 
 
@@ -404,6 +406,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
         err_txt = str(e).lower()
         if "unauthorized_client" in err_txt:
             print(
+                "[error_code] GMAIL_OAUTH_REFRESH_FAILED",
                 "Gmail OAuth refresh failed (unauthorized_client). Google rejected the client credentials.\n"
                 "This almost always means GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET + GMAIL_REFRESH_TOKEN "
                 "do not belong together.\n"
@@ -420,6 +423,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
             )
         else:
             print(
+                "[error_code] GMAIL_OAUTH_REFRESH_FAILED",
                 "Gmail OAuth refresh failed (invalid_grant). The refresh token is no longer accepted.\n"
                 "What to do:\n"
                 "  1. Run your local OAuth flow again to obtain a new refresh token.\n"
@@ -428,7 +432,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
                 f"Underlying error: {e}",
                 file=sys.stderr,
             )
-        raise SystemExit(1) from e
+        raise SystemExit(EXIT_GMAIL_OAUTH_REFRESH_FAILED) from e
     return creds
 
 
@@ -1066,7 +1070,7 @@ def main() -> int:
             return 1
 
         remaining = cfg["max_emails_per_label"]
-        q = f"newer_than:{cfg['date_window_days']}d"
+        q = f"newer_than:{cfg['date_window_days']}d" if cfg["date_window_days"] > 0 else None
         refs_with_source: list[tuple[dict[str, str], str]] = []
 
         for lab in family:
@@ -1166,7 +1170,7 @@ def main() -> int:
             cfg, gemini_client, all_rows_flat, brief_date
         )
 
-    filename = f"{brief_date}-daily-brief.md"
+    filename = cfg["output_filename"] or f"{brief_date}-daily-brief.md"
     markdown = _build_daily_brief_markdown(
         label_sections,
         date_str=brief_date,
