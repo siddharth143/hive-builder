@@ -11,8 +11,11 @@ from googleapiclient.errors import HttpError
 import digest
 
 from digest import (
+    ArticleSummaryPayload,
     EmailItem,
     GmailLabel,
+    KeyNumberPayload,
+    KeyNumbersPayload,
     ScoredSummary,
     _build_daily_brief_markdown,
     _email_to_markdown_section,
@@ -21,15 +24,17 @@ from digest import (
     _fetch_email_items,
     _fetch_email_metadata,
     _fetch_items_for_summarisation,
+    _generate_key_numbers_markdown,
     _gmail_open_url,
     _matches_filter,
     _normalize_date,
+    _normalize_tags,
     _parse_csv_env,
-    _parse_gemini_response,
-    _parse_hashtags,
-    _sanitize_key_numbers_markdown,
+    _parse_structured_response,
+    _render_key_numbers,
+    _scored_summary_from_payload,
+    _summarise,
     _summarise_items,
-    _strip_incomplete_trailing_main_point,
     _truncate,
 )
 
@@ -622,195 +627,302 @@ def test_normalize_date_unparseable_returns_raw():
     assert _normalize_date(raw) == raw
 
 
-# ── _parse_hashtags ────────────────────────────────────────────────────────────
+# ── _normalize_tags ────────────────────────────────────────────────────────────
 
-def test_parse_hashtags_with_hash_prefix():
-    assert _parse_hashtags("#openai #anthropic") == ["#openai", "#anthropic"]
-
-
-def test_parse_hashtags_without_hash_prefix():
-    assert _parse_hashtags("openai anthropic") == ["#openai", "#anthropic"]
+def test_normalize_tags_adds_hash_prefix():
+    assert _normalize_tags(["openai", "anthropic"]) == ["#openai", "#anthropic"]
 
 
-def test_parse_hashtags_mixed_case_normalized():
-    assert _parse_hashtags("#OpenAI") == ["#openai"]
+def test_normalize_tags_strips_existing_hash():
+    assert _normalize_tags(["#openai"]) == ["#openai"]
 
 
-def test_parse_hashtags_kebab_case_preserved():
-    assert _parse_hashtags("#prompt-engineering") == ["#prompt-engineering"]
+def test_normalize_tags_lowercases():
+    assert _normalize_tags(["OpenAI"]) == ["#openai"]
 
 
-def test_parse_hashtags_comma_separated():
-    result = _parse_hashtags("#ai-agents, #product-strategy")
-    assert "#ai-agents" in result
-    assert "#product-strategy" in result
+def test_normalize_tags_spaces_and_underscores_to_kebab():
+    assert _normalize_tags(["Prompt Engineering", "ai_agents"]) == [
+        "#prompt-engineering",
+        "#ai-agents",
+    ]
 
 
-def test_parse_hashtags_none_returns_empty():
-    assert _parse_hashtags("None") == []
+def test_normalize_tags_strips_invalid_chars():
+    assert _normalize_tags(["c++!", "a/b"]) == ["#c", "#ab"]
 
 
-def test_parse_hashtags_na_returns_empty():
-    assert _parse_hashtags("N/A") == []
+def test_normalize_tags_drops_none_placeholders():
+    assert _normalize_tags(["None", "N/A", "", "  "]) == []
 
 
-def test_parse_hashtags_empty_string_returns_empty():
-    assert _parse_hashtags("") == []
+def test_normalize_tags_empty_and_none_input():
+    assert _normalize_tags([]) == []
+    assert _normalize_tags(None) == []  # type: ignore[arg-type]
 
 
-def test_parse_hashtags_single_tag():
-    assert _parse_hashtags("#google") == ["#google"]
+# ── _scored_summary_from_payload ───────────────────────────────────────────────
+
+def _payload(**overrides) -> ArticleSummaryPayload:
+    base = dict(
+        skip=False,
+        theme="AI product strategy & agents",
+        read_minutes=3,
+        headline="Anthropic surpasses OpenAI in enterprise revenue",
+        tldr="Anthropic reached a $30B run-rate, overtaking OpenAI's $24B.",
+        key_insight="Enterprise positioning now beats consumer scale on revenue.",
+        main_points=["Run-rate hit $30B.", "Procurement teams prefer safety positioning."],
+        topics=["ai-industry", "revenue"],
+        companies=["Anthropic", "openai"],
+    )
+    base.update(overrides)
+    return ArticleSummaryPayload(**base)
 
 
-# ── _strip_incomplete_trailing_main_point ─────────────────────────────────────
-
-def test_strip_incomplete_trailing_main_point_keeps_when_last_has_period():
-    pts = ["First idea.", "Second idea."]
-    assert _strip_incomplete_trailing_main_point(pts) == pts
+def test_payload_skip_returns_none():
+    assert _scored_summary_from_payload(_payload(skip=True)) is None
 
 
-def test_strip_incomplete_trailing_main_point_drops_cut_off_last_bullet():
-    pts = ["Complete sentence here.", "The author provides a '10-year tour"]
-    assert _strip_incomplete_trailing_main_point(pts) == ["Complete sentence here."]
+def test_payload_maps_all_fields():
+    s = _scored_summary_from_payload(_payload())
+    assert s is not None
+    assert s.headline == "Anthropic surpasses OpenAI in enterprise revenue"
+    assert s.theme == "AI product strategy & agents"
+    assert s.read_minutes == 3
+    assert "$30B" in s.tldr
+    assert "Enterprise positioning" in s.key_insight
+    assert len(s.main_points) == 2
 
 
-def test_strip_incomplete_trailing_main_point_keeps_question_exclamation():
-    assert _strip_incomplete_trailing_main_point(["Really?"]) == ["Really?"]
-    assert _strip_incomplete_trailing_main_point(["Stop!"]) == ["Stop!"]
+def test_payload_read_minutes_clamped():
+    assert _scored_summary_from_payload(_payload(read_minutes=1)).read_minutes == 2
+    assert _scored_summary_from_payload(_payload(read_minutes=99)).read_minutes == 4
 
 
-# ── _parse_gemini_response ─────────────────────────────────────────────────────
-
-_VALID_RESPONSE = (
-    "Theme: AI product strategy & agents\n"
-    "Read minutes: 3\n"
-    "Article title: Anthropic surpasses OpenAI in enterprise revenue\n"
-    "TL;DR: Anthropic has reached a $30B run-rate, overtaking OpenAI's $24B. "
-    "Enterprise adoption of Claude is accelerating faster than GPT-4 equivalents.\n"
-    "Key insight: Anthropic's enterprise positioning now translates into higher run-rate revenue than OpenAI.\n"
-    "Main points:\n"
-    "- Anthropic's revenue run-rate hit $30B, ahead of OpenAI's $24B.\n"
-    "- Safety-focused positioning is winning enterprise procurement teams.\n"
-    "- OpenAI faces internal friction with CFO excluded from strategic decisions.\n"
-    "Topic: #ai-industry #revenue\n"
-    "Company: #anthropic #openai\n"
-)
+def test_payload_unknown_theme_normalized_to_default():
+    s = _scored_summary_from_payload(_payload(theme="Quantum Gardening"))
+    assert s.theme == "AI Product Management"
 
 
-def test_parse_gemini_response_skip_uppercase():
-    assert _parse_gemini_response("SKIP") is None
+def test_payload_theme_case_insensitive_normalization():
+    s = _scored_summary_from_payload(_payload(theme="vibe coding"))
+    assert s.theme == "Vibe coding"
 
 
-def test_parse_gemini_response_skip_lowercase():
-    assert _parse_gemini_response("skip") is None
+def test_payload_empty_headline_gets_placeholder():
+    s = _scored_summary_from_payload(_payload(headline="  "))
+    assert s.headline == "(untitled)"
 
 
-def test_parse_gemini_response_skip_with_trailing_newline():
-    assert _parse_gemini_response("SKIP\n") is None
+def test_payload_blank_main_points_dropped():
+    s = _scored_summary_from_payload(_payload(main_points=["Real point.", " ", ""]))
+    assert s.main_points == ["Real point."]
 
 
-def test_parse_gemini_response_valid_article_title():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
+def test_payload_tags_normalized_to_hashtags():
+    s = _scored_summary_from_payload(_payload())
+    assert s.topics == ["#ai-industry", "#revenue"]
+    assert s.companies == ["#anthropic", "#openai"]
+
+
+def test_payload_defaults_are_safe():
+    # A minimal valid payload (model omitted optional fields entirely).
+    s = _scored_summary_from_payload(ArticleSummaryPayload())
+    assert s is not None
+    assert s.read_minutes == 3
+    assert s.main_points == [] and s.topics == [] and s.companies == []
+
+
+# ── _parse_structured_response / _summarise ────────────────────────────────────
+
+class _FakeGeminiResponse:
+    def __init__(self, parsed=None, text=""):
+        self.parsed = parsed
+        self.text = text
+
+
+class _FakeGeminiClient:
+    """Mimics client.models.generate_content(...) returning a fixed response."""
+
+    def __init__(self, response):
+        self._response = response
+        self.calls: list[dict] = []
+
+    @property
+    def models(self):
+        return self
+
+    def generate_content(self, *, model, contents, config):
+        self.calls.append({"model": model, "contents": contents, "config": config})
+        if isinstance(self._response, Exception):
+            raise self._response
+        return self._response
+
+
+_SUMMARISE_CFG = {"gemini_model": "gemini-test", "persona": "a PM"}
+
+
+def test_parse_structured_response_prefers_sdk_parsed_object():
+    payload = _payload()
+    resp = _FakeGeminiResponse(parsed=payload, text="ignored")
+    assert _parse_structured_response(resp, ArticleSummaryPayload) is payload
+
+
+def test_parse_structured_response_accepts_parsed_dict():
+    resp = _FakeGeminiResponse(parsed={"skip": True})
+    out = _parse_structured_response(resp, ArticleSummaryPayload)
+    assert isinstance(out, ArticleSummaryPayload)
+    assert out.skip is True
+
+
+def test_parse_structured_response_falls_back_to_json_text():
+    resp = _FakeGeminiResponse(parsed=None, text='{"headline": "From text", "skip": false}')
+    out = _parse_structured_response(resp, ArticleSummaryPayload)
+    assert out.headline == "From text"
+
+
+def test_parse_structured_response_empty_raises():
+    with pytest.raises(ValueError):
+        _parse_structured_response(_FakeGeminiResponse(parsed=None, text=""), ArticleSummaryPayload)
+
+
+def test_parse_structured_response_garbage_json_raises():
+    resp = _FakeGeminiResponse(parsed=None, text="not json at all")
+    with pytest.raises(Exception):
+        _parse_structured_response(resp, ArticleSummaryPayload)
+
+
+def test_summarise_returns_scored_summary():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_payload()))
+    result = _summarise(_SUMMARISE_CFG, client, _make_item(), brief_date_str="2026-06-12")
+    assert isinstance(result, ScoredSummary)
     assert result.headline == "Anthropic surpasses OpenAI in enterprise revenue"
 
 
-def test_parse_gemini_response_valid_tldr():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert "$30B" in result.tldr
+def test_summarise_skip_payload_returns_none():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_payload(skip=True)))
+    assert _summarise(_SUMMARISE_CFG, client, _make_item(), brief_date_str="d") is None
 
 
-def test_parse_gemini_response_valid_main_points():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert len(result.main_points) == 3
-    assert any("$30B" in p for p in result.main_points)
+def test_summarise_requests_structured_json_output():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_payload()))
+    _summarise(_SUMMARISE_CFG, client, _make_item(), brief_date_str="d")
+    config = client.calls[0]["config"]
+    assert config["response_mime_type"] == "application/json"
+    assert config["response_schema"] is ArticleSummaryPayload
+    assert client.calls[0]["model"] == "gemini-test"
 
 
-def test_parse_gemini_response_valid_topics():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert "#ai-industry" in result.topics
-    assert "#revenue" in result.topics
+def test_summarise_prompt_contains_email_and_persona():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_payload()))
+    _summarise(_SUMMARISE_CFG, client, _make_item(subject="Unique subject 42"), brief_date_str="d")
+    prompt = client.calls[0]["contents"]
+    assert "Unique subject 42" in prompt
+    assert "a PM" in prompt
+    for theme in digest.THEME_SECTION_ORDER:
+        assert theme in prompt
 
 
-def test_parse_gemini_response_valid_companies():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert "#anthropic" in result.companies
-    assert "#openai" in result.companies
+def test_summarise_unparseable_response_raises():
+    # Counted as a per-email gemini_error by _summarise_items; must raise, not
+    # silently inject garbage into the brief (the old fallback behaviour).
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=None, text="oops"))
+    with pytest.raises(Exception):
+        _summarise(_SUMMARISE_CFG, client, _make_item(), brief_date_str="d")
 
 
-def test_parse_gemini_response_valid_theme_and_read_minutes():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert result.theme == "AI product strategy & agents"
-    assert result.read_minutes == 3
+def test_summarise_retries_transient_server_errors(monkeypatch):
+    monkeypatch.setattr(digest.time, "sleep", lambda s: None)
+    attempts = {"n": 0}
+
+    class _FlakyClient(_FakeGeminiClient):
+        def generate_content(self, *, model, contents, config):
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise digest.genai_errors.ServerError(503, {"error": {"message": "overloaded"}})
+            return _FakeGeminiResponse(parsed=_payload())
+
+    result = _summarise(_SUMMARISE_CFG, _FlakyClient(None), _make_item(), brief_date_str="d")
+    assert isinstance(result, ScoredSummary)
+    assert attempts["n"] == 3
 
 
-def test_parse_gemini_response_valid_key_insight():
-    result = _parse_gemini_response(_VALID_RESPONSE)
-    assert result is not None
-    assert "Anthropic" in result.key_insight
+# ── _render_key_numbers / _generate_key_numbers_markdown ───────────────────────
+
+def _kn(*pairs) -> KeyNumbersPayload:
+    return KeyNumbersPayload(numbers=[KeyNumberPayload(stat=s, context=c) for s, c in pairs])
 
 
-def test_parse_gemini_response_accepts_legacy_headline_label():
-    text = (
-        "Theme: Vibe coding\n"
-        "Read minutes: 2\n"
-        "Headline: Legacy title field still works\n"
-        "TL;DR: One. Two.\n"
-        "Key insight: Single sentence here.\n"
-        "Main points:\n- A.\n"
-        "Topic: None\n"
-        "Company: None\n"
+def test_render_key_numbers_formats_blockquotes():
+    out = _render_key_numbers(_kn(("42%", "Context one."), ("$3.2B", "Context two.")))
+    assert out == "> **42%** — Context one.\n> **$3.2B** — Context two."
+
+
+def test_render_key_numbers_caps_at_three():
+    out = _render_key_numbers(
+        _kn(("1%", "a."), ("2%", "b."), ("3%", "c."), ("4%", "d."))
     )
-    result = _parse_gemini_response(text)
-    assert result is not None
-    assert result.headline == "Legacy title field still works"
+    assert out.count("\n") == 2
+    assert "4%" not in out
 
 
-def test_parse_gemini_response_topic_none_returns_empty_list():
-    text = (
-        "Theme: AI Models\n"
-        "Read minutes: 3\n"
-        "Article title: A headline\n"
-        "TL;DR: A summary.\n"
-        "Key insight: One sentence.\n"
-        "Main points:\n- Point one.\n"
-        "Topic: None\n"
-        "Company: #openai\n"
+def test_render_key_numbers_drops_non_numeric_stats():
+    out = _render_key_numbers(
+        _kn(("a launch window", "Not numeric."), ("42%", "ok."), ("$1B", "ok."))
     )
-    result = _parse_gemini_response(text)
-    assert result is not None
-    assert result.topics == []
+    assert "launch window" not in out
+    assert "42%" in out
 
 
-def test_parse_gemini_response_company_none_returns_empty_list():
-    text = (
-        "Theme: AI Models\n"
-        "Read minutes: 3\n"
-        "Article title: A headline\n"
-        "TL;DR: A summary.\n"
-        "Key insight: One sentence.\n"
-        "Main points:\n- Point one.\n"
-        "Topic: #ai-agents\n"
-        "Company: None\n"
+def test_render_key_numbers_fewer_than_two_returns_empty():
+    assert _render_key_numbers(_kn(("42%", "Only one."))) == ""
+    assert _render_key_numbers(_kn()) == ""
+    assert _render_key_numbers(_kn(("no digits", "x."), ("also none", "y."))) == ""
+
+
+def test_render_key_numbers_blank_context_dropped():
+    assert _render_key_numbers(_kn(("42%", "  "), ("7x", "ok."))) == ""
+
+
+def test_generate_key_numbers_markdown_happy_path():
+    client = _FakeGeminiClient(
+        _FakeGeminiResponse(parsed=_kn(("42%", "Context."), ("$9B", "More context.")))
     )
-    result = _parse_gemini_response(text)
-    assert result is not None
-    assert result.companies == []
+    rows = [(_make_item(), _make_scored(tldr="Revenue grew 42% to $9B."), "L")]
+    out = _generate_key_numbers_markdown(_SUMMARISE_CFG, client, rows, "2026-06-12")
+    assert "> **42%** — Context." in out
+    config = client.calls[0]["config"]
+    assert config["response_schema"] is digest.KeyNumbersPayload
 
 
-def test_parse_gemini_response_fallback_on_malformed():
-    text = "This is just some random text without structure."
-    result = _parse_gemini_response(text)
-    assert result is not None
-    assert text in result.tldr
-    assert result.topics == []
-    assert result.companies == []
-    assert result.read_minutes == 3
+def test_generate_key_numbers_markdown_empty_rows_no_call():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_kn()))
+    assert _generate_key_numbers_markdown(_SUMMARISE_CFG, client, [], "d") == ""
+    assert client.calls == []
+
+
+def test_generate_key_numbers_markdown_no_digits_in_excerpts_skips_call():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=_kn()))
+    rows = [
+        (
+            _make_item(),
+            _make_scored(
+                headline="No numbers here",
+                tldr="Purely qualitative.",
+                key_insight="Nothing numeric.",
+                main_points=["All prose."],
+            ),
+            "L",
+        )
+    ]
+    assert _generate_key_numbers_markdown(_SUMMARISE_CFG, client, rows, "d") == ""
+    assert client.calls == []
+
+
+def test_generate_key_numbers_markdown_unparseable_returns_empty():
+    client = _FakeGeminiClient(_FakeGeminiResponse(parsed=None, text="garbage"))
+    rows = [(_make_item(), _make_scored(tldr="Grew 42%."), "L")]
+    assert _generate_key_numbers_markdown(_SUMMARISE_CFG, client, rows, "d") == ""
 
 
 # ── helpers ────────────────────────────────────────────────────────────────────
@@ -941,28 +1053,6 @@ def test_email_to_markdown_section_no_relevance_score():
 
 
 # ── _build_daily_brief_markdown ────────────────────────────────────────────────
-
-def test_sanitize_key_numbers_markdown_passes_valid_lines():
-    raw = (
-        "> **42%** — Context one.\n"
-        "> **$3.2B** — Context two.\n"
-        "> **128k tokens** — Context three."
-    )
-    out = _sanitize_key_numbers_markdown(raw)
-    assert out.count("\n") == 2
-    assert "42%" in out
-    assert "$3.2B" in out
-
-
-def test_sanitize_key_numbers_markdown_rejects_non_numeric_stat():
-    raw = "> **A launch window** — Not numeric.\n> **Another phrase** — Also not numeric."
-    assert _sanitize_key_numbers_markdown(raw) == ""
-
-
-def test_sanitize_key_numbers_markdown_rejects_chatty_model_output():
-    raw = "\" a strong numeric fact? Yes, it's a launch window."
-    assert _sanitize_key_numbers_markdown(raw) == ""
-
 
 def test_build_daily_brief_markdown_has_frontmatter():
     md = _build_daily_brief_markdown([], date_str="2024-01-01", key_numbers_markdown="")

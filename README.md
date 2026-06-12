@@ -153,7 +153,7 @@ pytest
 - `unauthorized_client`: Gmail refresh token and client credentials do not match.
 - `invalid_grant`: Gmail refresh token is expired/revoked; re-issue token.
 - `expired_access_token` (Dropbox): move to refresh-token Dropbox auth secrets.
-- Key numbers odd output: sanitizer now enforces strict numeric blockquote format and falls back cleanly.
+- Key numbers odd output: Gemini returns schema-validated JSON (structured output); non-numeric or sparse results fall back to a placeholder line.
 
 ## Reliability: Reduce Gmail OAuth Breakage
 

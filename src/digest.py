@@ -17,6 +17,7 @@ from typing import Any
 
 import dropbox as dropbox_sdk
 import requests
+from pydantic import BaseModel
 from dotenv import load_dotenv
 from dropbox.exceptions import ApiError, AuthError
 from dropbox.files import WriteMode
@@ -35,9 +36,8 @@ GMAIL_EXECUTE_RETRIES = 3       # built-in retry in googleapiclient .execute()
 GMAIL_FETCH_MAX_WORKERS = 8     # concurrent full-message fetch threads
 EXIT_GMAIL_OAUTH_REFRESH_FAILED = 42
 
-# Per-email structured summaries can be long; too-small limits truncate mid-bullet.
+# Per-email structured summaries can be long; too-small limits truncate JSON.
 GEMINI_MAX_OUTPUT_TOKENS = 8192
-GEMINI_SUMMARISE_MAX_TOKENS_EXTENDED = 12288
 GEMINI_KEY_NUMBERS_MAX_TOKENS = 768
 GEMINI_MAX_WORKERS = 5          # concurrent summarisation threads
 GEMINI_RETRY_ATTEMPTS = 3       # per-call retry on transient errors
@@ -94,6 +94,31 @@ class ScoredSummary:
     main_points: list   # bullet strings (concrete points)
     topics: list        # topic hashtags e.g. ['#prompt-engineering']
     companies: list     # company hashtags e.g. ['#openai']
+
+
+# ── Gemini structured-output schemas ───────────────────────────────────────────
+# Passed as response_schema so Gemini returns validated JSON directly; the
+# fields mirror ScoredSummary, which the markdown builder consumes.
+
+class ArticleSummaryPayload(BaseModel):
+    skip: bool = False          # True → discard email (promotional/transactional)
+    theme: str = ""
+    read_minutes: int = 3
+    headline: str = ""
+    tldr: str = ""
+    key_insight: str = ""
+    main_points: list[str] = []
+    topics: list[str] = []
+    companies: list[str] = []
+
+
+class KeyNumberPayload(BaseModel):
+    stat: str                   # the number itself, e.g. "$30B" or "42%"
+    context: str                # one sentence of context
+
+
+class KeyNumbersPayload(BaseModel):
+    numbers: list[KeyNumberPayload] = []
 
 
 @dataclass(frozen=True)
@@ -167,21 +192,14 @@ def _normalize_date(raw: str) -> str:
         return raw
 
 
-def _parse_hashtags(raw: str) -> list[str]:
-    """Extract and normalize hashtag tokens from a Gemini output field value."""
-    raw = raw.strip()
-    if raw.lower() in ("none", "n/a", "-", ""):
-        return []
-    tokens = re.split(r"[,;\s]+", raw)
+def _normalize_tags(raw: list[str]) -> list[str]:
+    """Normalize model-provided tags to lowercase kebab-case '#hashtags'."""
     result: list[str] = []
-    for token in tokens:
-        token = token.strip().lstrip("#").strip(".,;:")
-        if not token or token.lower() in ("none", "n/a"):
-            continue
-        # Normalize to lowercase-hyphenated, strip non-alphanumeric except hyphens
+    for token in raw or []:
+        token = (token or "").strip().lstrip("#").strip(".,;:")
         normalized = re.sub(r"[\s_]+", "-", token.lower())
-        normalized = re.sub(r"[^a-z0-9\-]", "", normalized)
-        if normalized:
+        normalized = re.sub(r"[^a-z0-9\-]", "", normalized).strip("-")
+        if normalized and normalized not in ("none", "n-a", "na"):
             result.append(f"#{normalized}")
     return result
 
@@ -208,33 +226,6 @@ def _email_sort_timestamp(item: EmailItem) -> float:
         return dt.timestamp()
     except Exception:
         return 0.0
-
-
-def _strip_incomplete_trailing_main_point(points: list[str]) -> list[str]:
-    """
-    If the last main-point bullet looks cut off (no sentence-ending punctuation),
-    drop it. Model truncation usually affects only the final bullet.
-    """
-    if not points:
-        return points
-    last = points[-1].strip()
-    if re.search(r"[.!?]['\"]?\s*$", last):
-        return points
-    return points[:-1]
-
-
-def _gemini_finish_reason_name(resp: Any) -> str | None:
-    """Return finish_reason enum name (e.g. MAX_TOKENS) if present."""
-    try:
-        cands = getattr(resp, "candidates", None) or []
-        if not cands:
-            return None
-        fr = getattr(cands[0], "finish_reason", None)
-        if fr is None:
-            return None
-        return getattr(fr, "name", None) or str(fr)
-    except Exception:
-        return None
 
 
 # ── Email body extraction ──────────────────────────────────────────────────────
@@ -647,163 +638,62 @@ def _fetch_items_for_summarisation(
 
 # ── Gemini ─────────────────────────────────────────────────────────────────────
 
-def _parse_gemini_response(text: str) -> ScoredSummary | None:
-    """
-    Parse a Gemini summarisation response.
-
-    Returns ``None``          → Gemini decided to SKIP this email.
-    Returns ``ScoredSummary`` → parsed (or fallback) result.
-
-    Expected machine-readable block (see ``_build_summarise_prompt``).
-    """
-    stripped = text.strip()
-
-    if re.match(r"^SKIP\s*$", stripped, re.IGNORECASE):
+def _scored_summary_from_payload(payload: ArticleSummaryPayload) -> ScoredSummary | None:
+    """Convert a validated Gemini JSON payload into a ScoredSummary (None → skip)."""
+    if payload.skip:
         return None
-
-    theme_m = re.search(r"(?im)^\s*Theme\s*:\s*(.+)$", stripped, re.MULTILINE)
-    read_m = re.search(r"(?im)^\s*Read\s+minutes\s*:\s*([234])\s*$", stripped, re.MULTILINE)
-    title_m = re.search(
-        r"(?im)^\s*(?:Article\s+title|Headline)\s*:\s*(.+)$",
-        stripped,
-        re.MULTILINE,
-    )
-    tldr_m = re.search(
-        r"(?im)^\s*TL;?DR\s*:\s*(.+?)(?=^\s*Key\s+insight\s*:|\Z)",
-        stripped,
-        re.DOTALL | re.MULTILINE,
-    )
-    insight_m = re.search(
-        r"(?im)^\s*Key\s+insight\s*:\s*(.+?)(?=^\s*Main\s+points\s*:|\Z)",
-        stripped,
-        re.DOTALL | re.MULTILINE,
-    )
-    points_m = re.search(
-        r"(?im)^\s*Main\s+points\s*:\s*\n(.*?)(?=^\s*Topic\s*:|\Z)",
-        stripped,
-        re.DOTALL | re.MULTILINE,
-    )
-    topic_m = re.search(r"(?im)^\s*Topic\s*:\s*(.+)$", stripped, re.MULTILINE)
-    company_m = re.search(r"(?im)^\s*Company\s*:\s*(.+)$", stripped, re.MULTILINE)
-
-    if theme_m and read_m and title_m and tldr_m and insight_m:
-        headline = title_m.group(1).strip()
-        tldr = tldr_m.group(1).strip()
-        key_insight = insight_m.group(1).strip()
-        theme = _normalize_theme(theme_m.group(1).strip())
-        try:
-            read_minutes = int(read_m.group(1).strip())
-        except ValueError:
-            read_minutes = 3
-        read_minutes = max(2, min(4, read_minutes))
-
-        main_points: list[str] = []
-        if points_m:
-            main_points = [
-                re.sub(r"^\s*[-•*]\s*", "", line).strip()
-                for line in points_m.group(1).splitlines()
-                if re.match(r"\s*[-•*]", line) and line.strip()
-            ]
-            main_points = _strip_incomplete_trailing_main_point(main_points)
-
-        topics = _parse_hashtags(topic_m.group(1)) if topic_m else []
-        companies = _parse_hashtags(company_m.group(1)) if company_m else []
-
-        return ScoredSummary(
-            headline=headline,
-            theme=theme,
-            read_minutes=read_minutes,
-            tldr=tldr,
-            key_insight=key_insight,
-            main_points=main_points,
-            topics=topics,
-            companies=companies,
-        )
-
-    _debug(f"[gemini] structured parse failed — using fallback:\n{stripped[:200]}")
-    first_line = next((ln.strip() for ln in stripped.splitlines() if ln.strip()), stripped)
     return ScoredSummary(
-        headline=first_line[:100],
-        theme=_DEFAULT_THEME,
-        read_minutes=3,
-        tldr=stripped,
-        key_insight="",
-        main_points=[],
-        topics=[],
-        companies=[],
+        headline=payload.headline.strip() or "(untitled)",
+        theme=_normalize_theme(payload.theme),
+        read_minutes=max(2, min(4, payload.read_minutes)),
+        tldr=payload.tldr.strip(),
+        key_insight=payload.key_insight.strip(),
+        main_points=[p.strip() for p in payload.main_points if p and p.strip()],
+        topics=_normalize_tags(payload.topics),
+        companies=_normalize_tags(payload.companies),
     )
+
+
+def _parse_structured_response(resp: Any, schema: type[BaseModel]) -> BaseModel:
+    """
+    Extract the schema instance from a structured-output Gemini response.
+
+    Prefers the SDK's pre-parsed object; falls back to validating the raw
+    JSON text. Raises pydantic.ValidationError / ValueError on garbage, which
+    callers count as a per-email Gemini error.
+    """
+    parsed = getattr(resp, "parsed", None)
+    if isinstance(parsed, schema):
+        return parsed
+    if isinstance(parsed, dict):
+        return schema.model_validate(parsed)
+    text = (getattr(resp, "text", "") or "").strip()
+    if not text:
+        raise ValueError("empty Gemini structured response")
+    return schema.model_validate_json(text)
 
 
 def _build_summarise_prompt(cfg: dict[str, Any], item: EmailItem, brief_date_str: str) -> str:
     theme_list = "\n".join(f"- {t}" for t in THEME_SECTION_ORDER)
-    return f"""#role:
-You are a senior product manager's daily briefing assistant. Your job is to convert newsletter emails into structured fields for a daily Obsidian brief. Follow every formatting rule below exactly — no deviations, no extra or placeholder fields.
+    return f"""You are a senior product manager's daily briefing assistant. Convert this newsletter email into structured JSON fields for the Daily Brief — {brief_date_str}.
 
-The full brief for **{brief_date_str}** is assembled by software from many emails. **You only see one email.** Your output must be the plain **OUTPUT FIELD BLOCK** at the bottom — not the full Markdown document.
+Think like a senior PM. Prioritise strategic insights, market trends, competitive intelligence, frameworks with real case studies, and actionable data points. Ruthlessly filter noise.
 
-#PERSONA
-Think like a senior PM. Prioritise: strategic insights, market trends, competitive intelligence, frameworks with real case studies, actionable data points. Ruthlessly filter noise.
-
-#DOCUMENT STRUCTURE (assembled elsewhere — context only)
-The final document includes, in order:
-1. TITLE — `# Daily Brief — {brief_date_str}`
-2. KEY NUMBERS — blockquotes with 2–3 striking numeric facts across today's articles (another step)
-3. THEME INDEX — markdown table by theme
-4. ARTICLES — grouped under `## {{theme}}` headers
-
-You supply **classification + per-article content** for step 4 via the field block.
-
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-PER-ARTICLE RULES (this email)
-━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-
-- **Article title** — sentence case, specific (this becomes the `###` heading in the brief).
-- **Read time minutes** — integer **2**, **3**, or **4** only:
-  - Short (1–2 thin points) = 2
-  - Standard (3–5 solid points) = 3
-  - Dense (long / technical) = 4
-- **TL;DR** — 2–3 sentences. Concrete numbers, names, or outcomes where they exist. Never vague.
-- **Key insight** — **exactly one sentence**: the single most useful or surprising thing; what to remember if nothing else is read.
-- **Main points** — **3–5** bullets (`- ` lines). Each must be one **complete** sentence ending with **`.`**, **`!`**, or **`?`** (include closing quotes before the final period if needed). **Not** a restatement of the TL;DR.
-- If you are tight on length, output **fewer** bullets (minimum **3**) — **never** stop mid-sentence, mid-quote, or mid-word. A truncated bullet is worse than one fewer bullet.
-- **Topic** / **Company** — hashtags in kebab-case (e.g. `#openai`). Use `None` if none apply.
-- **Theme** — exactly **one** line from this list (copy spelling and casing exactly):
-{theme_list}
-
-#RULES
-
-NEVER include:
-- Urgency ratings, urgency emojis (🔴🟡⚪), or any urgency field
-- Markdown `###` headings, YAML front matter, or table syntax in your output
-- Placeholder lines like "TBD" or "N/A" except `None` for Topic/Company as specified
-
-ALWAYS:
-- Put **only** the OUTPUT FIELD BLOCK in your response after you decide to keep the email (no preamble)
-- Use sentence case for Article title
-- Every **Main points** line must be a full sentence with terminal punctuation before the next line starts
-
-DISCARD RULE
-Output the single word SKIP — nothing else — if the email is:
+SKIP RULE — set "skip": true (other fields may be empty) if the email is:
 - Purely promotional, course/event sales, or cart abandonment
 - Onboarding drip with no substantive editorial content
 - Transactional (receipts, notifications, confirmations)
-When in doubt, keep it.
-- Do not include placeholder entries.
+When in doubt, keep it ("skip": false).
 
----
-
-OUTPUT FIELD BLOCK (required when not SKIP — plain lines only):
-Theme: <one theme from the list above>
-Read minutes: <2|3|4>
-Article title: <sentence case title>
-TL;DR: <2–3 sentences>
-Key insight: <one sentence only>
-Main points:
-- <sentence>
-- <sentence>
-- <sentence>
-Topic: <#tags or None>
-Company: <#tags or None>
+FIELD GUIDANCE (when keeping):
+- headline: specific, sentence case.
+- theme: exactly one of:
+{theme_list}
+- read_minutes: 2 (short/thin), 3 (standard), or 4 (dense/technical).
+- tldr: 2–3 sentences with concrete numbers, names, or outcomes where they exist. Never vague.
+- key_insight: exactly one sentence — the single most useful or surprising thing.
+- main_points: 3–5 complete sentences with concrete points, not a restatement of the tldr.
+- topics / companies: kebab-case tags like "prompt-engineering" or "openai"; empty lists if none apply.
 
 Reader persona: {cfg["persona"]}
 
@@ -823,37 +713,29 @@ def _summarise(
     *,
     brief_date_str: str,
 ) -> ScoredSummary | None:
-    """Call Gemini to summarise *item*. Returns None if Gemini SKIPped the email."""
+    """Call Gemini to summarise *item*. Returns None if Gemini skipped the email."""
     prompt = _build_summarise_prompt(cfg, item, brief_date_str)
 
-    def _call(max_tokens: int) -> Any:
+    def _call() -> Any:
         return client.models.generate_content(
             model=cfg["gemini_model"],
             contents=prompt,
-            config={"max_output_tokens": max_tokens},
+            config={
+                "max_output_tokens": GEMINI_MAX_OUTPUT_TOKENS,
+                "response_mime_type": "application/json",
+                "response_schema": ArticleSummaryPayload,
+            },
         )
 
     resp = _with_retry(
-        lambda: _call(GEMINI_MAX_OUTPUT_TOKENS),
+        _call,
         max_attempts=GEMINI_RETRY_ATTEMPTS,
         backoff_base=GEMINI_RETRY_BACKOFF,
         retryable=_RETRYABLE_GEMINI,
         label=f"gemini/summarise {item.msg_id}",
     )
-    if _gemini_finish_reason_name(resp) == "MAX_TOKENS":
-        _debug(
-            f"[gemini] summarise finish_reason=MAX_TOKENS msg={item.msg_id}; "
-            f"retrying with max_output_tokens={GEMINI_SUMMARISE_MAX_TOKENS_EXTENDED}"
-        )
-        resp = _with_retry(
-            lambda: _call(GEMINI_SUMMARISE_MAX_TOKENS_EXTENDED),
-            max_attempts=GEMINI_RETRY_ATTEMPTS,
-            backoff_base=GEMINI_RETRY_BACKOFF,
-            retryable=_RETRYABLE_GEMINI,
-            label=f"gemini/summarise_retry {item.msg_id}",
-        )
-    text = (getattr(resp, "text", "") or "").strip()
-    return _parse_gemini_response(text)
+    payload = _parse_structured_response(resp, ArticleSummaryPayload)
+    return _scored_summary_from_payload(payload)
 
 
 def _summarise_items(
@@ -910,16 +792,12 @@ def _summarise_items(
 def _build_key_numbers_prompt(date_str: str, digest_excerpts: str) -> str:
     return f"""You are a senior product manager's briefing editor.
 
-Below are excerpts from newsletter articles that will appear in the **Daily Brief — {date_str}**.
+Below are excerpts from newsletter articles in the Daily Brief — {date_str}.
 
-Write **only** the "Key numbers" body: **2–3** markdown blockquote lines. Each line must follow this pattern exactly:
-> **{{number or stat}}** — {{one sentence of context}}
-
-Use genuinely striking or significant numbers mentioned in the excerpts.
-If there are fewer than **2** strong numeric facts, output exactly this single line (italic):
-_No striking numeric facts in today's articles._
-
-Do not add a heading, preamble, or bullet list outside those rules.
+Pick the 2–3 genuinely striking or significant numeric facts across the excerpts.
+For each, return the stat itself (e.g. "$30B", "42%", "128k tokens") and one
+sentence of context. If there are fewer than 2 strong numeric facts, return an
+empty list.
 
 ---
 
@@ -927,39 +805,25 @@ Do not add a heading, preamble, or bullet list outside those rules.
 """
 
 
-def _sanitize_key_numbers_markdown(raw: str) -> str:
+def _render_key_numbers(payload: KeyNumbersPayload) -> str:
     """
-    Enforce key-number section formatting.
+    Render structured key numbers as markdown blockquotes.
 
-    Accept only lines shaped like:
-      > **<numeric stat>** — <context sentence>
-    Keep at most 3 lines. If we cannot recover at least 2 valid lines, return "".
+    Drops entries whose stat contains no digit; keeps at most 3. Returns ""
+    unless at least 2 valid entries remain (the brief shows a fallback line).
     """
-    text = (raw or "").strip()
-    if not text:
-        return ""
-    if text == "_No striking numeric facts in today's articles._":
-        return text
-
-    valid_lines: list[str] = []
-    for line in text.splitlines():
-        ln = line.strip().strip('"').strip("'")
-        if not ln:
+    lines: list[str] = []
+    for entry in payload.numbers:
+        stat = entry.stat.strip()
+        context = entry.context.strip()
+        if not stat or not context or not re.search(r"\d", stat):
             continue
-        m = re.match(r"^>\s*\*\*(.+?)\*\*\s+—\s+(.+)$", ln)
-        if not m:
-            continue
-        stat = m.group(1).strip()
-        context = m.group(2).strip()
-        if not re.search(r"\d", stat):
-            continue
-        valid_lines.append(f"> **{stat}** — {context}")
-        if len(valid_lines) == 3:
+        lines.append(f"> **{stat}** — {context}")
+        if len(lines) == 3:
             break
-
-    if len(valid_lines) < 2:
+    if len(lines) < 2:
         return ""
-    return "\n".join(valid_lines)
+    return "\n".join(lines)
 
 
 def _generate_key_numbers_markdown(
@@ -990,7 +854,11 @@ def _generate_key_numbers_markdown(
         return client.models.generate_content(
             model=cfg["gemini_model"],
             contents=prompt,
-            config={"max_output_tokens": GEMINI_KEY_NUMBERS_MAX_TOKENS},
+            config={
+                "max_output_tokens": GEMINI_KEY_NUMBERS_MAX_TOKENS,
+                "response_mime_type": "application/json",
+                "response_schema": KeyNumbersPayload,
+            },
         )
 
     resp = _with_retry(
@@ -1000,8 +868,12 @@ def _generate_key_numbers_markdown(
         retryable=_RETRYABLE_GEMINI,
         label="gemini/key_numbers",
     )
-    raw = (getattr(resp, "text", "") or "").strip()
-    return _sanitize_key_numbers_markdown(raw)
+    try:
+        payload = _parse_structured_response(resp, KeyNumbersPayload)
+    except Exception as e:
+        _debug(f"[gemini] key numbers unparseable, using fallback line: {e!r}")
+        return ""
+    return _render_key_numbers(payload)
 
 
 # ── Markdown ───────────────────────────────────────────────────────────────────
