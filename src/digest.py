@@ -7,6 +7,7 @@ import html as html_module
 import os
 import re
 import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -31,6 +32,8 @@ from googleapiclient.errors import HttpError
 GMAIL_SCOPES = ("https://www.googleapis.com/auth/gmail.readonly",)
 GMAIL_TOKEN_URI = "https://oauth2.googleapis.com/token"
 GMAIL_EXECUTE_RETRIES = 3       # built-in retry in googleapiclient .execute()
+GMAIL_FETCH_MAX_WORKERS = 8     # concurrent full-message fetch threads
+EXIT_GMAIL_OAUTH_REFRESH_FAILED = 42
 
 # Per-email structured summaries can be long; too-small limits truncate mid-bullet.
 GEMINI_MAX_OUTPUT_TOKENS = 8192
@@ -91,6 +94,14 @@ class ScoredSummary:
     main_points: list   # bullet strings (concrete points)
     topics: list        # topic hashtags e.g. ['#prompt-engineering']
     companies: list     # company hashtags e.g. ['#openai']
+
+
+@dataclass(frozen=True)
+class EmailMetadata:
+    """Cheap per-message preview (format=metadata) used for keyword filtering."""
+    msg_id: str
+    subject: str
+    snippet: str
 
 
 @dataclass(frozen=True)
@@ -404,6 +415,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
         err_txt = str(e).lower()
         if "unauthorized_client" in err_txt:
             print(
+                "[error_code] GMAIL_OAUTH_REFRESH_FAILED",
                 "Gmail OAuth refresh failed (unauthorized_client). Google rejected the client credentials.\n"
                 "This almost always means GMAIL_CLIENT_ID + GMAIL_CLIENT_SECRET + GMAIL_REFRESH_TOKEN "
                 "do not belong together.\n"
@@ -420,6 +432,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
             )
         else:
             print(
+                "[error_code] GMAIL_OAUTH_REFRESH_FAILED",
                 "Gmail OAuth refresh failed (invalid_grant). The refresh token is no longer accepted.\n"
                 "What to do:\n"
                 "  1. Run your local OAuth flow again to obtain a new refresh token.\n"
@@ -428,7 +441,7 @@ def _gmail_credentials(cfg: dict[str, Any]) -> Credentials:
                 f"Underlying error: {e}",
                 file=sys.stderr,
             )
-        raise SystemExit(1) from e
+        raise SystemExit(EXIT_GMAIL_OAUTH_REFRESH_FAILED) from e
     return creds
 
 
@@ -540,6 +553,95 @@ def _fetch_email_item(service: Any, msg_id: str) -> EmailItem:
         date=date,
         snippet=snippet,
         body=body,
+    )
+
+
+def _fetch_email_metadata(service: Any, msg_id: str) -> EmailMetadata:
+    """Fetch only subject + snippet via the cheap ``format=metadata`` request."""
+    msg = (
+        service.users()
+        .messages()
+        .get(userId="me", id=msg_id, format="metadata", metadataHeaders=["Subject"])
+        .execute(num_retries=GMAIL_EXECUTE_RETRIES)
+    )
+    headers = (msg.get("payload") or {}).get("headers") or []
+    return EmailMetadata(
+        msg_id=msg_id,
+        subject=_header(headers, "Subject") or "(no subject)",
+        snippet=(msg.get("snippet") or "").strip(),
+    )
+
+
+def _fetch_email_items(
+    service_factory: Any,
+    msg_ids: list[str],
+    *,
+    max_workers: int = GMAIL_FETCH_MAX_WORKERS,
+    fetch_one: Any = _fetch_email_item,
+) -> list[Any]:
+    """
+    Fetch messages concurrently with *fetch_one*, preserving the order of *msg_ids*.
+
+    googleapiclient service objects are not thread-safe (they share one
+    httplib2.Http), so each worker thread builds its own service via
+    *service_factory* and reuses it for all messages it handles.
+
+    Raises the first exception encountered (e.g. HttpError), matching the
+    previous sequential behaviour.
+    """
+    if not msg_ids:
+        return []
+
+    local = threading.local()
+
+    def _fetch(mid: str) -> Any:
+        svc = getattr(local, "service", None)
+        if svc is None:
+            svc = service_factory()
+            local.service = svc
+        return fetch_one(svc, mid)
+
+    workers = max(1, min(max_workers, len(msg_ids)))
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        return list(executor.map(_fetch, msg_ids))
+
+
+def _fetch_items_for_summarisation(
+    service_factory: Any,
+    deduped: list[tuple[str, str]],
+    keywords: list[str],
+) -> tuple[list[tuple[EmailItem, str]], int]:
+    """
+    Metadata-first fetch pipeline.
+
+    When keyword filtering is enabled, first fetch cheap metadata (subject +
+    snippet) for all messages, drop keyword matches, and only fetch full
+    bodies for the survivors. Without keywords the metadata pass is skipped.
+
+    *deduped* is a list of ``(msg_id, source_label_name)`` pairs.
+    Returns ``(items_with_source_label, keyword_filtered_count)``.
+    """
+    keyword_filtered = 0
+    if keywords and deduped:
+        metas = _fetch_email_items(
+            service_factory,
+            [mid for mid, _ in deduped],
+            fetch_one=_fetch_email_metadata,
+        )
+        surviving: list[tuple[str, str]] = []
+        for meta, (mid, source_label_name) in zip(metas, deduped):
+            if _matches_filter(meta.subject, meta.snippet, keywords):
+                keyword_filtered += 1
+                _debug(f"[filter] keyword drop: {meta.subject!r}")
+            else:
+                surviving.append((mid, source_label_name))
+    else:
+        surviving = list(deduped)
+
+    items = _fetch_email_items(service_factory, [mid for mid, _ in surviving])
+    return (
+        [(item, source) for item, (_, source) in zip(items, surviving)],
+        keyword_filtered,
     )
 
 
@@ -1044,7 +1146,11 @@ def main() -> int:
 
     try:
         creds = _gmail_credentials(cfg)
-        service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+        def service_factory() -> Any:
+            return build("gmail", "v1", credentials=creds, cache_discovery=False)
+
+        service = service_factory()
     except HttpError as e:
         print(f"Gmail API error: {e}", file=sys.stderr)
         return 1
@@ -1109,19 +1215,13 @@ def main() -> int:
                 seen_msg_ids.add(mid)
                 deduped.append((mid, source_label_name))
 
-        keyword_filtered = 0
-        items_to_summarise: list[tuple[EmailItem, str]] = []
-        for mid, source_label_name in deduped:
-            try:
-                item = _fetch_email_item(service, mid)
-            except HttpError as e:
-                print(f"Gmail API error fetching message {mid}: {e}", file=sys.stderr)
-                return 1
-            if _matches_filter(item.subject, item.snippet, cfg["filter_keywords"]):
-                keyword_filtered += 1
-                _debug(f"[filter] keyword drop: {item.subject!r}")
-                continue
-            items_to_summarise.append((item, source_label_name))
+        try:
+            items_to_summarise, keyword_filtered = _fetch_items_for_summarisation(
+                service_factory, deduped, cfg["filter_keywords"]
+            )
+        except HttpError as e:
+            print(f"Gmail API error fetching messages: {e}", file=sys.stderr)
+            return 1
 
         gemini_skipped = 0
         gemini_errors = 0

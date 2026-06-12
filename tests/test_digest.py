@@ -1,7 +1,14 @@
 """Unit tests for digest.py — covers all pure utility and parsing functions."""
 from __future__ import annotations
 
+import base64
+import threading
+
+import httplib2
 import pytest
+from googleapiclient.errors import HttpError
+
+import digest
 
 from digest import (
     EmailItem,
@@ -11,6 +18,9 @@ from digest import (
     _email_to_markdown_section,
     _expand_label_family,
     _extract_display_name,
+    _fetch_email_items,
+    _fetch_email_metadata,
+    _fetch_items_for_summarisation,
     _gmail_open_url,
     _matches_filter,
     _normalize_date,
@@ -137,6 +147,284 @@ def test_expand_label_family_sorted_alphabetically():
     labs = _labels("Z/Beta", "Z/Alpha", "Z")
     result = _expand_label_family(labs, "Z")
     assert [l.name for l in result] == ["Z", "Z/Alpha", "Z/Beta"]
+
+
+def test_gmail_credentials_invalid_grant_uses_dedicated_exit_code(monkeypatch):
+    def _raise_refresh_error(self, request):  # noqa: ARG001
+        raise digest.RefreshError("invalid_grant: Token has been expired or revoked.")
+
+    monkeypatch.setattr(digest.Credentials, "refresh", _raise_refresh_error)
+    cfg = {
+        "gmail_refresh_token": "rt",
+        "gmail_client_id": "cid",
+        "gmail_client_secret": "csec",
+    }
+
+    with pytest.raises(SystemExit) as exc:
+        digest._gmail_credentials(cfg)
+
+    assert exc.value.code == digest.EXIT_GMAIL_OAUTH_REFRESH_FAILED
+
+
+# ── _fetch_email_items (parallel fetch) ────────────────────────────────────────
+
+def _b64(text: str) -> str:
+    return base64.urlsafe_b64encode(text.encode("utf-8")).decode("ascii")
+
+
+def _fake_message(mid: str, *, fmt: str = "full", subject: str | None = None) -> dict:
+    msg = {
+        "id": mid,
+        "threadId": f"thread-{mid}",
+        "snippet": f"snippet for {mid}",
+        "payload": {
+            "mimeType": "text/plain",
+            "headers": [
+                {"name": "Subject", "value": subject if subject is not None else f"Subject {mid}"},
+                {"name": "From", "value": f"Sender {mid} <s@example.com>"},
+                {"name": "Date", "value": "Sat, 11 Apr 2026 15:30:49 +0000"},
+            ],
+        },
+    }
+    # Like the real API: only format=full includes body content.
+    if fmt == "full":
+        msg["payload"]["body"] = {"data": _b64(f"body of {mid}")}
+    return msg
+
+
+class _FakeGmailService:
+    """Minimal stand-in for the googleapiclient Gmail service.
+
+    Supports users().messages().get(...).execute(num_retries=...) for both
+    format=full and format=metadata. Optionally raises HttpError for specific
+    ids, blocks on a barrier (to prove concurrency), records which thread used
+    this service instance, and records every (msg_id, format) request in
+    *request_log* (shareable across instances created by one factory).
+    """
+
+    def __init__(
+        self,
+        *,
+        fail_ids=frozenset(),
+        barrier=None,
+        used_by_threads=None,
+        request_log=None,
+        subjects=None,
+    ):
+        self.fail_ids = fail_ids
+        self.barrier = barrier
+        self.used_by_threads = used_by_threads if used_by_threads is not None else set()
+        self.request_log = request_log if request_log is not None else []
+        self.subjects = subjects or {}
+        self._lock = threading.Lock()
+
+    def users(self):
+        return self
+
+    def messages(self):
+        return self
+
+    def get(self, userId, id, format, metadataHeaders=None):  # noqa: A002, ARG002
+        svc = self
+
+        class _Req:
+            def execute(self, num_retries=0):  # noqa: ARG002
+                with svc._lock:
+                    svc.used_by_threads.add(threading.get_ident())
+                    svc.request_log.append((id, format))
+                if svc.barrier is not None:
+                    svc.barrier.wait(timeout=5)
+                if id in svc.fail_ids:
+                    raise HttpError(httplib2.Response({"status": "500"}), b"server error")
+                return _fake_message(id, fmt=format, subject=svc.subjects.get(id))
+
+        return _Req()
+
+
+def _logged_factory(request_log, **kwargs):
+    """Service factory whose instances all append to the shared *request_log*."""
+    return lambda: _FakeGmailService(request_log=request_log, **kwargs)
+
+
+def test_fetch_email_items_empty_input_returns_empty():
+    factory_calls = []
+
+    def factory():
+        factory_calls.append(1)
+        return _FakeGmailService()
+
+    assert _fetch_email_items(factory, []) == []
+    assert factory_calls == []  # no service built when there is nothing to fetch
+
+
+def test_fetch_email_items_preserves_input_order():
+    ids = [f"m{i}" for i in range(10)]
+    items = _fetch_email_items(lambda: _FakeGmailService(), ids, max_workers=4)
+    assert [it.msg_id for it in items] == ids
+
+
+def test_fetch_email_items_parses_full_message_fields():
+    items = _fetch_email_items(lambda: _FakeGmailService(), ["m1"])
+    item = items[0]
+    assert item.subject == "Subject m1"
+    assert item.from_addr == "Sender m1 <s@example.com>"
+    assert item.thread_id == "thread-m1"
+    assert item.snippet == "snippet for m1"
+    assert item.body == "body of m1"
+
+
+def test_fetch_email_items_single_message_uses_one_worker():
+    services = []
+
+    def factory():
+        svc = _FakeGmailService()
+        services.append(svc)
+        return svc
+
+    items = _fetch_email_items(factory, ["only"], max_workers=8)
+    assert len(items) == 1
+    assert len(services) == 1
+
+
+def test_fetch_email_items_runs_concurrently():
+    # A barrier of 3 parties only releases if 3 fetches are in flight at once.
+    # Sequential execution would time out and raise BrokenBarrierError.
+    barrier = threading.Barrier(3)
+    ids = ["a", "b", "c"]
+    items = _fetch_email_items(
+        lambda: _FakeGmailService(barrier=barrier), ids, max_workers=3
+    )
+    assert [it.msg_id for it in items] == ids
+
+
+def test_fetch_email_items_propagates_http_error():
+    factory = lambda: _FakeGmailService(fail_ids={"bad"})  # noqa: E731
+    with pytest.raises(HttpError):
+        _fetch_email_items(factory, ["ok1", "bad", "ok2"], max_workers=2)
+
+
+def test_fetch_email_items_each_thread_gets_own_service():
+    services: list[_FakeGmailService] = []
+    lock = threading.Lock()
+
+    def factory():
+        svc = _FakeGmailService()
+        with lock:
+            services.append(svc)
+        return svc
+
+    ids = [f"m{i}" for i in range(20)]
+    _fetch_email_items(factory, ids, max_workers=4)
+
+    # No more services than workers, and each instance was only ever
+    # touched by a single thread (the thread-safety requirement).
+    assert 1 <= len(services) <= 4
+    for svc in services:
+        assert len(svc.used_by_threads) == 1
+
+
+# ── _fetch_email_metadata ──────────────────────────────────────────────────────
+
+def test_fetch_email_metadata_parses_subject_and_snippet():
+    meta = _fetch_email_metadata(_FakeGmailService(), "m1")
+    assert meta.msg_id == "m1"
+    assert meta.subject == "Subject m1"
+    assert meta.snippet == "snippet for m1"
+
+
+def test_fetch_email_metadata_missing_subject_falls_back():
+    meta = _fetch_email_metadata(_FakeGmailService(subjects={"m1": ""}), "m1")
+    assert meta.subject == "(no subject)"
+
+
+def test_fetch_email_metadata_requests_metadata_format_only():
+    log: list = []
+    _fetch_email_metadata(_FakeGmailService(request_log=log), "m1")
+    assert log == [("m1", "metadata")]
+
+
+# ── _fetch_items_for_summarisation (metadata-first filtering) ──────────────────
+
+def test_summarisation_fetch_no_keywords_skips_metadata_pass():
+    log: list = []
+    deduped = [("m1", "L1"), ("m2", "L2")]
+    items, filtered = _fetch_items_for_summarisation(_logged_factory(log), deduped, [])
+    assert filtered == 0
+    assert [(it.msg_id, src) for it, src in items] == [("m1", "L1"), ("m2", "L2")]
+    # No metadata requests at all — straight to full fetch.
+    assert sorted(log) == [("m1", "full"), ("m2", "full")]
+
+
+def test_summarisation_fetch_dropped_emails_never_fetched_full():
+    log: list = []
+    factory = _logged_factory(log, subjects={"spam": "Huge SALE today only"})
+    deduped = [("keep1", "L"), ("spam", "L"), ("keep2", "L")]
+    items, filtered = _fetch_items_for_summarisation(factory, deduped, ["sale"])
+
+    assert filtered == 1
+    assert [it.msg_id for it, _ in items] == ["keep1", "keep2"]
+    # The dropped message got a metadata request but never a full fetch.
+    assert ("spam", "metadata") in log
+    assert ("spam", "full") not in log
+    # Survivors got both.
+    assert ("keep1", "full") in log
+    assert ("keep2", "full") in log
+
+
+def test_summarisation_fetch_filter_matches_in_snippet():
+    # Snippets are "snippet for {mid}" — keyword present in every snippet.
+    deduped = [("m1", "L"), ("m2", "L")]
+    items, filtered = _fetch_items_for_summarisation(
+        _logged_factory([]), deduped, ["snippet for m2"]
+    )
+    assert filtered == 1
+    assert [it.msg_id for it, _ in items] == ["m1"]
+
+
+def test_summarisation_fetch_filter_case_insensitive():
+    factory = _logged_factory([], subjects={"m1": "UNSUBSCRIBE NOW"})
+    items, filtered = _fetch_items_for_summarisation(factory, [("m1", "L")], ["unsubscribe"])
+    assert filtered == 1
+    assert items == []
+
+
+def test_summarisation_fetch_all_dropped_returns_empty():
+    factory = _logged_factory([], subjects={"a": "sale!", "b": "sale!!"})
+    items, filtered = _fetch_items_for_summarisation(
+        factory, [("a", "L"), ("b", "L")], ["sale"]
+    )
+    assert items == []
+    assert filtered == 2
+
+
+def test_summarisation_fetch_preserves_order_and_source_labels():
+    deduped = [(f"m{i}", f"Label{i}") for i in range(8)]
+    items, filtered = _fetch_items_for_summarisation(
+        _logged_factory([]), deduped, ["no-match-keyword"]
+    )
+    assert filtered == 0
+    assert [(it.msg_id, src) for it, src in items] == deduped
+
+
+def test_summarisation_fetch_full_items_have_bodies():
+    items, _ = _fetch_items_for_summarisation(
+        _logged_factory([]), [("m1", "L")], ["no-match"]
+    )
+    assert items[0][0].body == "body of m1"
+
+
+def test_summarisation_fetch_empty_input():
+    log: list = []
+    items, filtered = _fetch_items_for_summarisation(_logged_factory(log), [], ["sale"])
+    assert items == []
+    assert filtered == 0
+    assert log == []
+
+
+def test_summarisation_fetch_metadata_phase_error_propagates():
+    factory = _logged_factory([], fail_ids={"bad"})
+    with pytest.raises(HttpError):
+        _fetch_items_for_summarisation(factory, [("ok", "L"), ("bad", "L")], ["sale"])
 
 
 # ── _gmail_open_url ────────────────────────────────────────────────────────────

@@ -154,3 +154,27 @@ pytest
 - `invalid_grant`: Gmail refresh token is expired/revoked; re-issue token.
 - `expired_access_token` (Dropbox): move to refresh-token Dropbox auth secrets.
 - Key numbers odd output: sanitizer now enforces strict numeric blockquote format and falls back cleanly.
+
+## Reliability: Reduce Gmail OAuth Breakage
+
+For personal Gmail OAuth, access tokens refresh automatically, but a revoked/expired refresh token still requires re-consent.
+Use these controls to make that rare and visible:
+
+1. In Google Cloud OAuth consent screen, publish app status to **Production** (not Testing).
+2. Keep one stable OAuth client; do not mix token/client from different OAuth apps.
+3. Keep scheduled runs active (helps avoid long inactivity revocation).
+4. Use GitHub Actions failure status + run summary to spot and recover from auth failures quickly.
+
+### Failure visibility in GitHub
+
+When `src/digest.py` exits with Gmail OAuth refresh failure, the workflow now:
+
+- classifies the failure explicitly,
+- writes a recovery checklist into the run summary,
+- uploads `digest.log` as an artifact for failed runs,
+- fails the job so you still see it as red in Actions.
+
+### If you want true zero-touch auth
+
+For fully unattended operation, move to Google Workspace + service account with domain-wide delegation.
+That removes the user refresh-token lifecycle from this pipeline.
