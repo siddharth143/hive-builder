@@ -856,6 +856,57 @@ def _summarise(
     return _parse_gemini_response(text)
 
 
+def _summarise_items(
+    cfg: dict[str, Any],
+    client: genai.Client,
+    tagged_items: list[tuple[EmailItem, str, str]],
+    *,
+    brief_date_str: str,
+    max_workers: int = GEMINI_MAX_WORKERS,
+) -> tuple[dict[str, list[tuple[EmailItem, ScoredSummary, str]]], dict[str, int], dict[str, int]]:
+    """
+    Summarise all emails across every label in one shared thread pool.
+
+    *tagged_items* is a list of ``(item, parent_label, source_label_name)``;
+    pooling everything globally means a small label cannot leave workers idle
+    while a large label still has emails queued.
+
+    Returns ``(rows_by_parent, skipped_by_parent, errors_by_parent)``.
+    Rows preserve the input order within each parent label. Parents whose
+    items were all skipped/errored map to an empty list in *rows_by_parent*.
+    """
+    rows_by_parent: dict[str, list[tuple[EmailItem, ScoredSummary, str]]] = {}
+    skipped_by_parent: dict[str, int] = {}
+    errors_by_parent: dict[str, int] = {}
+    for _, parent, _ in tagged_items:
+        rows_by_parent.setdefault(parent, [])
+        skipped_by_parent.setdefault(parent, 0)
+        errors_by_parent.setdefault(parent, 0)
+
+    if not tagged_items:
+        return rows_by_parent, skipped_by_parent, errors_by_parent
+
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [
+            executor.submit(_summarise, cfg, client, item, brief_date_str=brief_date_str)
+            for item, _, _ in tagged_items
+        ]
+        for future, (item, parent, source_label_name) in zip(futures, tagged_items):
+            try:
+                scored = future.result()
+            except Exception as e:
+                print(f"Gemini error for {item.subject!r}: {e}", file=sys.stderr)
+                errors_by_parent[parent] += 1
+                continue
+            if scored is None:
+                skipped_by_parent[parent] += 1
+                _debug(f"[gemini] SKIP: {item.subject!r}")
+                continue
+            rows_by_parent[parent].append((item, scored, source_label_name))
+
+    return rows_by_parent, skipped_by_parent, errors_by_parent
+
+
 def _build_key_numbers_prompt(date_str: str, digest_excerpts: str) -> str:
     return f"""You are a senior product manager's briefing editor.
 
@@ -1163,7 +1214,9 @@ def main() -> int:
         print(f"Gmail API error listing labels: {e}", file=sys.stderr)
         return 1
 
-    label_sections: list[tuple[str, list[tuple[EmailItem, ScoredSummary, str]]]] = []
+    # Phase 1: resolve labels and fetch emails; collect everything to summarise.
+    tagged_items: list[tuple[EmailItem, str, str]] = []  # (item, parent_label, source_label)
+    label_stats: dict[str, dict[str, int]] = {}
 
     for parent_label in cfg["labels"]:
         family = _expand_label_family(all_labels, parent_label)
@@ -1223,34 +1276,33 @@ def main() -> int:
             print(f"Gmail API error fetching messages: {e}", file=sys.stderr)
             return 1
 
-        gemini_skipped = 0
-        gemini_errors = 0
-        rows: list[tuple[EmailItem, ScoredSummary, str]] = []
+        tagged_items.extend(
+            (item, parent_label, source_label_name)
+            for item, source_label_name in items_to_summarise
+        )
+        label_stats[parent_label] = {
+            "fetched": fetched,
+            "deduped": len(deduped),
+            "keyword_filtered": keyword_filtered,
+            "labels_included": len(family),
+        }
 
-        with ThreadPoolExecutor(max_workers=GEMINI_MAX_WORKERS) as executor:
-            futures = [
-                executor.submit(_summarise, cfg, gemini_client, item, brief_date_str=brief_date)
-                for item, _ in items_to_summarise
-            ]
-            for future, (item, source_label_name) in zip(futures, items_to_summarise):
-                try:
-                    scored = future.result()
-                except Exception as e:
-                    print(f"Gemini error for {item.subject!r}: {e}", file=sys.stderr)
-                    gemini_errors += 1
-                    continue
-                if scored is None:
-                    gemini_skipped += 1
-                    _debug(f"[gemini] SKIP: {item.subject!r}")
-                    continue
-                rows.append((item, scored, source_label_name))
+    # Phase 2: summarise everything across all labels in one shared pool.
+    rows_by_parent, skipped_by_parent, errors_by_parent = _summarise_items(
+        cfg, gemini_client, tagged_items, brief_date_str=brief_date
+    )
 
-        kept = len(rows)
+    label_sections: list[tuple[str, list[tuple[EmailItem, ScoredSummary, str]]]] = []
+    for parent_label in cfg["labels"]:
+        rows = rows_by_parent.get(parent_label, [])
+        stats = label_stats[parent_label]
         print(
             "[label] "
-            + f"{parent_label!r}: fetched={fetched} deduped={len(deduped)} "
-            + f"keyword_filtered={keyword_filtered} gemini_skipped={gemini_skipped} "
-            + f"gemini_errors={gemini_errors} kept={kept} labels_included={len(family)}",
+            + f"{parent_label!r}: fetched={stats['fetched']} deduped={stats['deduped']} "
+            + f"keyword_filtered={stats['keyword_filtered']} "
+            + f"gemini_skipped={skipped_by_parent.get(parent_label, 0)} "
+            + f"gemini_errors={errors_by_parent.get(parent_label, 0)} kept={len(rows)} "
+            + f"labels_included={stats['labels_included']}",
             file=sys.stderr,
         )
         label_sections.append((parent_label, rows))

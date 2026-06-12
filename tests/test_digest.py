@@ -28,6 +28,7 @@ from digest import (
     _parse_gemini_response,
     _parse_hashtags,
     _sanitize_key_numbers_markdown,
+    _summarise_items,
     _strip_incomplete_trailing_main_point,
     _truncate,
 )
@@ -425,6 +426,146 @@ def test_summarisation_fetch_metadata_phase_error_propagates():
     factory = _logged_factory([], fail_ids={"bad"})
     with pytest.raises(HttpError):
         _fetch_items_for_summarisation(factory, [("ok", "L"), ("bad", "L")], ["sale"])
+
+
+# ── _summarise_items (cross-label shared pool) ─────────────────────────────────
+
+def _tagged(mid: str, parent: str, source: str | None = None) -> tuple:
+    item = EmailItem(
+        msg_id=mid,
+        thread_id=f"t-{mid}",
+        subject=f"Subject {mid}",
+        from_addr="A <a@example.com>",
+        date="Sat, 11 Apr 2026 15:30:49 +0000",
+        snippet="s",
+        body="b",
+    )
+    return (item, parent, source if source is not None else f"{parent}/Sub")
+
+
+def _scored_for(item: EmailItem) -> ScoredSummary:
+    return _make_scored(headline=f"Headline {item.msg_id}")
+
+
+def test_summarise_items_empty_input():
+    rows, skipped, errors = _summarise_items({}, None, [], brief_date_str="2026-06-12")
+    assert rows == {} and skipped == {} and errors == {}
+
+
+def test_summarise_items_groups_by_parent_label(monkeypatch):
+    monkeypatch.setattr(
+        digest, "_summarise", lambda cfg, client, item, *, brief_date_str: _scored_for(item)
+    )
+    tagged = [_tagged("a1", "P1"), _tagged("b1", "P2"), _tagged("a2", "P1")]
+    rows, skipped, errors = _summarise_items({}, None, tagged, brief_date_str="d")
+
+    assert [it.msg_id for it, _, _ in rows["P1"]] == ["a1", "a2"]
+    assert [it.msg_id for it, _, _ in rows["P2"]] == ["b1"]
+    assert skipped == {"P1": 0, "P2": 0}
+    assert errors == {"P1": 0, "P2": 0}
+
+
+def test_summarise_items_preserves_order_within_parent(monkeypatch):
+    monkeypatch.setattr(
+        digest, "_summarise", lambda cfg, client, item, *, brief_date_str: _scored_for(item)
+    )
+    # Interleave two parents heavily; order within each must survive pooling.
+    tagged = [_tagged(f"m{i}", "P1" if i % 2 == 0 else "P2") for i in range(12)]
+    rows, _, _ = _summarise_items({}, None, tagged, brief_date_str="d", max_workers=4)
+
+    assert [it.msg_id for it, _, _ in rows["P1"]] == [f"m{i}" for i in range(0, 12, 2)]
+    assert [it.msg_id for it, _, _ in rows["P2"]] == [f"m{i}" for i in range(1, 12, 2)]
+
+
+def test_summarise_items_passes_source_label_through(monkeypatch):
+    monkeypatch.setattr(
+        digest, "_summarise", lambda cfg, client, item, *, brief_date_str: _scored_for(item)
+    )
+    tagged = [_tagged("m1", "P1", source="P1/Lenny")]
+    rows, _, _ = _summarise_items({}, None, tagged, brief_date_str="d")
+    assert rows["P1"][0][2] == "P1/Lenny"
+
+
+def test_summarise_items_counts_skips_per_parent(monkeypatch):
+    def fake(cfg, client, item, *, brief_date_str):
+        return None if item.msg_id.startswith("skip") else _scored_for(item)
+
+    monkeypatch.setattr(digest, "_summarise", fake)
+    tagged = [
+        _tagged("keep1", "P1"),
+        _tagged("skip1", "P1"),
+        _tagged("skip2", "P2"),
+    ]
+    rows, skipped, errors = _summarise_items({}, None, tagged, brief_date_str="d")
+
+    assert skipped == {"P1": 1, "P2": 1}
+    assert errors == {"P1": 0, "P2": 0}
+    assert [it.msg_id for it, _, _ in rows["P1"]] == ["keep1"]
+    assert rows["P2"] == []
+
+
+def test_summarise_items_counts_errors_per_parent_and_continues(monkeypatch):
+    def fake(cfg, client, item, *, brief_date_str):
+        if item.msg_id == "boom":
+            raise RuntimeError("gemini exploded")
+        return _scored_for(item)
+
+    monkeypatch.setattr(digest, "_summarise", fake)
+    tagged = [_tagged("ok1", "P1"), _tagged("boom", "P1"), _tagged("ok2", "P2")]
+    rows, skipped, errors = _summarise_items({}, None, tagged, brief_date_str="d")
+
+    # One failure must not abort the rest.
+    assert errors == {"P1": 1, "P2": 0}
+    assert [it.msg_id for it, _, _ in rows["P1"]] == ["ok1"]
+    assert [it.msg_id for it, _, _ in rows["P2"]] == ["ok2"]
+
+
+def test_summarise_items_all_skipped_parent_keeps_empty_entry(monkeypatch):
+    monkeypatch.setattr(digest, "_summarise", lambda *a, **k: None)
+    rows, skipped, _ = _summarise_items(
+        {}, None, [_tagged("m1", "OnlyParent")], brief_date_str="d"
+    )
+    assert rows == {"OnlyParent": []}
+    assert skipped == {"OnlyParent": 1}
+
+
+def test_summarise_items_runs_across_labels_concurrently(monkeypatch):
+    # 4 items split across 2 labels; barrier of 4 only releases if all four
+    # summarisations are in flight simultaneously — i.e. items from different
+    # labels share one pool. Per-label pooling (2 at a time) would raise
+    # BrokenBarrierError on timeout.
+    barrier = threading.Barrier(4)
+
+    def fake(cfg, client, item, *, brief_date_str):
+        barrier.wait(timeout=5)
+        return _scored_for(item)
+
+    monkeypatch.setattr(digest, "_summarise", fake)
+    tagged = [
+        _tagged("a1", "P1"),
+        _tagged("a2", "P1"),
+        _tagged("b1", "P2"),
+        _tagged("b2", "P2"),
+    ]
+    rows, _, errors = _summarise_items({}, None, tagged, brief_date_str="d", max_workers=4)
+
+    assert errors == {"P1": 0, "P2": 0}
+    assert len(rows["P1"]) == 2 and len(rows["P2"]) == 2
+
+
+def test_summarise_items_passes_brief_date_and_clients_through(monkeypatch):
+    seen = []
+
+    def fake(cfg, client, item, *, brief_date_str):
+        seen.append((cfg, client, brief_date_str))
+        return _scored_for(item)
+
+    monkeypatch.setattr(digest, "_summarise", fake)
+    cfg_sentinel, client_sentinel = object(), object()
+    _summarise_items(
+        cfg_sentinel, client_sentinel, [_tagged("m1", "P")], brief_date_str="2026-06-12"
+    )
+    assert seen == [(cfg_sentinel, client_sentinel, "2026-06-12")]
 
 
 # ── _gmail_open_url ────────────────────────────────────────────────────────────
