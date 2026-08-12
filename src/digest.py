@@ -11,7 +11,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
 
@@ -386,7 +386,33 @@ def _load_config() -> dict[str, Any]:
         "dropbox_app_secret": dropbox_app_secret,
         "dropbox_folder_path": os.environ["DROPBOX_FOLDER_PATH"].strip().rstrip("/"),
         "max_emails_per_label": max_emails,
+        # Optional one-off backfill: BRIEF_DATE=YYYY-MM-DD selects that UTC calendar day only.
+        "brief_date": _optional_brief_date(),
     }
+
+
+def _optional_brief_date() -> datetime | None:
+    raw = (os.environ.get("BRIEF_DATE") or "").strip()
+    if not raw:
+        return None
+    try:
+        return datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    except ValueError:
+        print("BRIEF_DATE must be YYYY-MM-DD.", file=sys.stderr)
+        raise SystemExit(1)
+
+
+def _gmail_list_query(cfg: dict[str, Any]) -> str:
+    """Rolling window normally; exact UTC calendar day when BRIEF_DATE is set."""
+    brief = cfg.get("brief_date")
+    if isinstance(brief, datetime):
+        start = brief.date()
+        end = start + timedelta(days=1)
+        return (
+            f"after:{start.year}/{start.month}/{start.day} "
+            f"before:{end.year}/{end.month}/{end.day}"
+        )
+    return f"newer_than:{cfg['date_window_days']}d"
 
 
 # ── Gmail ──────────────────────────────────────────────────────────────────────
@@ -1057,10 +1083,13 @@ def _upload_to_dropbox(cfg: dict[str, Any], content: str, filename: str) -> bool
 
 def main() -> int:
     cfg = _load_config()
-    brief_date = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+    brief_dt = cfg["brief_date"] or datetime.now(tz=timezone.utc)
+    brief_date = brief_dt.strftime("%Y-%m-%d")
+    list_q = _gmail_list_query(cfg)
     print(
         "[config] "
-        + f"labels={cfg['labels']!r} date_window_days={cfg['date_window_days']} "
+        + f"labels={cfg['labels']!r} brief_date={brief_date!r} "
+        + f"gmail_q={list_q!r} date_window_days={cfg['date_window_days']} "
         + f"max_emails_per_label={cfg['max_emails_per_label']} "
         + f"filter_keywords={len(cfg['filter_keywords'])} "
         + f"dropbox_folder={cfg['dropbox_folder_path']!r}",
@@ -1097,7 +1126,7 @@ def main() -> int:
             return 1
 
         remaining = cfg["max_emails_per_label"]
-        q = f"newer_than:{cfg['date_window_days']}d"
+        q = list_q
         refs_with_source: list[tuple[dict[str, str], str]] = []
 
         for lab in family:

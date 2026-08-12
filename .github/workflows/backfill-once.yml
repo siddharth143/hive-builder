@@ -1,0 +1,55 @@
+# ONE-TIME backfill for empty Jul 26–Aug 11 briefs. Do not merge to main.
+# Delete this branch after the run completes.
+name: One-time digest backfill
+
+on:
+  workflow_dispatch:
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    env:
+      GMAIL_CLIENT_ID: ${{ secrets.GMAIL_CLIENT_ID }}
+      GMAIL_CLIENT_SECRET: ${{ secrets.GMAIL_CLIENT_SECRET }}
+      GMAIL_REFRESH_TOKEN: ${{ secrets.GMAIL_REFRESH_TOKEN }}
+      GMAIL_LABELS: ${{ secrets.GMAIL_LABELS }}
+      DATE_WINDOW_DAYS: ${{ secrets.DATE_WINDOW_DAYS }}
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
+      SUMMARISATION_PERSONA: ${{ secrets.SUMMARISATION_PERSONA }}
+      FILTER_KEYWORDS: ${{ secrets.FILTER_KEYWORDS }}
+      MAX_EMAILS_PER_LABEL: ${{ secrets.MAX_EMAILS_PER_LABEL }}
+      DROPBOX_ACCESS_TOKEN: ${{ secrets.DROPBOX_ACCESS_TOKEN }}
+      DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+      DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+      DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+      DROPBOX_FOLDER_PATH: ${{ secrets.DROPBOX_FOLDER_PATH }}
+      DEBUG: ${{ secrets.DEBUG }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Backfill 2026-07-26 through 2026-08-11
+        run: |
+          set -euo pipefail
+          start=2026-07-26
+          end=2026-08-11
+          d="$start"
+          while true; do
+            echo "===== BRIEF_DATE=$d ====="
+            BRIEF_DATE="$d" python src/digest.py
+            if [ "$d" = "$end" ]; then
+              break
+            fi
+            d=$(date -I -d "$d + 1 day")
+            # brief pause to reduce Gemini burst rate across days
+            sleep 3
+          done
+          echo "===== backfill complete ====="
