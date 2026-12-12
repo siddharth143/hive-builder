@@ -25,6 +25,7 @@ from google import genai
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from google.oauth2.credentials import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.errors import HttpError
@@ -706,6 +707,23 @@ Body:
 """
 
 
+def _make_gemini_client(api_key: str) -> genai.Client:
+    """Gemini Developer API client pinned to v1beta.
+
+    google-genai 3.0+ calls v1 by default. The -latest aliases, including
+    gemini-flash-latest, exist only on v1beta and 404 on v1.
+    """
+    return genai.Client(
+        api_key=api_key,
+        http_options=genai_types.HttpOptions(api_version="v1beta"),
+    )
+
+
+def _gemini_batch_failed(attempted: int, error_count: int) -> bool:
+    """True when every email sent to Gemini failed, so no brief should upload."""
+    return attempted > 0 and error_count == attempted
+
+
 def _summarise(
     cfg: dict[str, Any],
     client: genai.Client,
@@ -1078,7 +1096,7 @@ def main() -> int:
         print(f"Gmail API error: {e}", file=sys.stderr)
         return 1
 
-    gemini_client = genai.Client(api_key=cfg["gemini_api_key"])
+    gemini_client = _make_gemini_client(cfg["gemini_api_key"])
 
     try:
         all_labels = _list_gmail_labels(service)
@@ -1178,6 +1196,15 @@ def main() -> int:
             file=sys.stderr,
         )
         label_sections.append((parent_label, rows))
+
+    total_gemini_errors = sum(errors_by_parent.values())
+    if _gemini_batch_failed(len(tagged_items), total_gemini_errors):
+        print(
+            "Gemini failed for every email "
+            f"({total_gemini_errors} error(s)); not uploading a brief.",
+            file=sys.stderr,
+        )
+        return 1
 
     all_rows_flat: list[tuple[EmailItem, ScoredSummary, str]] = [
         (item, scored, sl)

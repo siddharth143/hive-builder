@@ -1157,3 +1157,30 @@ def test_build_daily_brief_markdown_no_relevance_anywhere():
     rows = [(_make_item(), _make_scored(), "L")]
     md = _build_daily_brief_markdown([("Education", rows)], date_str="2024-01-01", key_numbers_markdown="")
     assert "/5" not in md
+
+
+def test_make_gemini_client_targets_v1beta(monkeypatch):
+    captured: dict = {}
+
+    class _Capture:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(digest.genai, "Client", _Capture)
+    digest._make_gemini_client("test-key")
+
+    assert captured["api_key"] == "test-key"
+    assert captured["http_options"].api_version == "v1beta"
+
+
+def test_gemini_batch_failed_when_every_attempt_errors():
+    assert digest._gemini_batch_failed(3, 3) is True
+
+
+def test_gemini_batch_failed_false_when_nothing_was_sent():
+    assert digest._gemini_batch_failed(0, 0) is False
+
+
+def test_gemini_batch_failed_false_when_any_call_succeeded():
+    assert digest._gemini_batch_failed(3, 0) is False
+    assert digest._gemini_batch_failed(3, 2) is False
